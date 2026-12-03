@@ -4,6 +4,6 @@
   "main": "index.js",
   "dependencies": {
     "node-telegram-bot-api": "^0.66.0",
-    "@whiskeysockets/baileys": "6.5.0"
+    "@whiskeysockets/baileys": "7.0.0"
   }
 }
