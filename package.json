@@ -1,8 +1,8 @@
 {
   "name": "wa-tool-bot",
-  "version": "1.0.0",
   "main": "index.js",
   "dependencies": {
-    "node-telegram-bot-api": "^0.61.0"
+    "node-telegram-bot-api": "^0.66.0",
+    "@whiskeysockets/baileys": "^6.7.0"
   }
 }
