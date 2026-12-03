@@ -11,35 +11,36 @@ bot.onText(/\/start/, (msg) => {
 bot.onText(/\/pair (.+)/, async (msg, match) => {
   const num = match[1].replace(/[^0-9]/g, '');
   if (num.length < 10) return bot.sendMessage(msg.chat.id, "Number no correct. Try: /pair 2349049253105");
-  bot.sendMessage(msg.chat.id, "⏳ Generating REAL pairing code... wait, send /pair ONLY ONCE");
+  bot.sendMessage(msg.chat.id, "⏳ Generating code... send /pair ONLY ONCE");
 
   try {
     const { version } = await fetchLatestBaileysVersion();
-    const folder = 'auth_' + num + '_' + Date.now();
+    // REUSE same folder - no new device every time, so e go connect FAST
+    const folder = 'auth_' + num;
     const { state, saveCreds } = await useMultiFileAuthState(folder);
 
     const sock = makeWASocket({
       version,
       auth: state,
       printQRInTerminal: false,
-      // THIS IS THE FIX - must look like real Chrome, not WA-TOOL
       browser: ["Ubuntu", "Chrome", "20.0.04"],
       markOnlineOnConnect: false,
-      syncFullHistory: false
+      syncFullHistory: false,
+      shouldSyncHistoryMessage: false,
+      generateHighQualityLinkPreview: false,
+      getMessage: async () => undefined
     });
     sock.ev.on('creds.update', saveCreds);
-
-    // Wait for WhatsApp to open connection
-    await new Promise(r => setTimeout(r, 4000));
+    await new Promise(r => setTimeout(r, 3000));
 
     const code = await sock.requestPairingCode(num);
-    bot.sendMessage(msg.chat.id, `✅ PAIR CODE for *${num}*:\n\n*${code}*\n\nWhatsApp > Linked Devices > Link a device > Link with phone number > Enter this code NOW! E go expire in 30 sec.`, { parse_mode: 'Markdown' });
+    bot.sendMessage(msg.chat.id, `✅ PAIR CODE for *${num}*:\n\n*${code}*\n\nEnter am NOW, keep WhatsApp open + phone on charger + on WiFi`, { parse_mode: 'Markdown' });
 
     sock.ev.on('connection.update', (u) => {
       if (u.connection === 'open') bot.sendMessage(msg.chat.id, "🎉 PAIRED! WhatsApp don connect!");
     });
   } catch (e) {
-    bot.sendMessage(msg.chat.id, "❌ Error: " + e.message + "\nWait 1 min, send /pair again ONCE.");
+    bot.sendMessage(msg.chat.id, "❌ Error: " + e.message);
   }
 });
 
