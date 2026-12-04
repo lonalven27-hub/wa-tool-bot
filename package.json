@@ -1,9 +1,14 @@
+
 {
-  "name": "wa-tool-bot",
+  "name": "loner-whatsapp-pairing",
   "version": "1.0.0",
+  "type": "module",
   "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
   "dependencies": {
-    "node-telegram-bot-api": "^0.66.0",
-    "@whiskeysockets/baileys": "7.0.0"
+    "@whiskeysockets/baileys": "latest",
+    "pino": "latest"
   }
 }
