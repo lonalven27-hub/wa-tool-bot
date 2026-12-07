@@ -1,20 +1,7 @@
-// language: JavaScript, file: bot.js, target: Termux
-import * as baileys from '@whiskeysockets/baileys';
+// language: JavaScript, file: index.js
+import makeWASocket, { useMultiFileAuthState, DisconnectReason } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import http from 'node:http';
-
-// ======================================
-// BAILEYS INITIALIZATION
-// ======================================
-const makeWASocket = baileys.default?.default || baileys.default || baileys.makeWASocket;
-const { useMultiFileAuthState, DisconnectReason } = baileys;
-
-if (typeof makeWASocket !== 'function') {
-  throw new Error('Baileys makeWASocket export is unavailable.');
-}
-if (!useMultiFileAuthState) {
-  throw new Error('Baileys authentication module is unavailable.');
-}
 
 // ======================================
 // CONFIGURATION
@@ -28,7 +15,6 @@ let reconnectTimer = null;
 let pairingRequested = false;
 let currentSocket = null;
 
-// In-memory state (resets on restart)
 const groupSettings = new Map();
 const warnings = new Map();
 const spamTracker = new Map();
@@ -393,7 +379,6 @@ async function startBot() {
       if (!state.creds.registered && PHONE_NUMBER && !pairingRequested) {
         pairingRequested = true;
         try {
-          // Wait 3 seconds before requesting to ensure socket is fully initialized
           await sleep(3000); 
           const code = await sock.requestPairingCode(PHONE_NUMBER.replace(/\D/g, ''));
           console.log('YOUR PAIRING CODE:', code);
