@@ -1,18 +1,13 @@
-
 {
-  "name": "wa-tool-bot",
-  "version": "3.0.0",
-  "description": "WA Tool Bot - WhatsApp Group Management and Utility Bot",
+  "name": "wabot",
+  "version": "1.0.0",
   "type": "module",
-  "main": "index.js",
+  "main": "bot.js",
   "scripts": {
-    "start": "node index.js"
-  },
-  "engines": {
-    "node": ">=18"
+    "start": "node bot.js"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "6.7.18",
-    "pino": "9.6.0"
+    "@whiskeysockets/baileys": "^6.7.18",
+    "pino": "^9.3.2"
   }
 }
