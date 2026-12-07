@@ -1,7 +1,17 @@
 {
   "name": "wa-tool-bot",
   "version": "1.0.0",
+  "description": "WhatsApp automation bot",
   "main": "index.js",
-  "scripts": { "start": "node index.js" },
-  "engines": { "node": ">=18" }
+  "type": "module",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "6.7.18",
+    "pino": "^9.6.0"
+  }
 }
