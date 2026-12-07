@@ -1,17 +1,7 @@
-
 {
-  "name": "loner-whatsapp-pairing",
-  "version": "1.0.1",
-  "type": "module",
+  "name": "wa-tool-bot",
+  "version": "1.0.0",
   "main": "index.js",
-  "scripts": {
-    "start": "node index.js"
-  },
-  "engines": {
-    "node": ">=20.0.0"
-  },
-  "dependencies": {
-    "@whiskeysockets/baileys": "6.7.24",
-    "pino": "9.6.0"
-  }
+  "scripts": { "start": "node index.js" },
+  "engines": { "node": ">=18" }
 }
