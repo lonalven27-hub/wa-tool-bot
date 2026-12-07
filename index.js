@@ -1,25 +1,25 @@
-// language: JavaScript, file: index.js
 import makeWASocket, { useMultiFileAuthState, DisconnectReason } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import http from 'node:http';
 
-// ======================================
-// CONFIGURATION
-// ======================================
-const PHONE_NUMBER = process.env.PHONE_NUMBER;
-const OWNER_NUMBER = (process.env.OWNER_NUMBER || '').replace(/\D/g, '');
+// ==========================================
+// CHANGE THESE TO YOUR ACTUAL NUMBERS
+// NO + SIGN, NO SPACES. Example: 2348012345678
+// ==========================================
+const PHONE_NUMBER = "2348012345678"; 
+const OWNER_NUMBER = "2348012345678"; 
+// ==========================================
+
 const PREFIX = '.';
 const START_TIME = Date.now();
 
-let reconnectTimer = null;
-let pairingRequested = false;
+let pairingCodeRequested = false;
 let currentSocket = null;
 
 const groupSettings = new Map();
 const warnings = new Map();
 const spamTracker = new Map();
 
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const cleanJid = jid => (jid || '').split(':')[0];
 const getNumber = jid => (jid || '').split('@')[0].replace(/\D/g, '');
 
@@ -64,10 +64,7 @@ function addWarning(jid, user) {
   return count;
 }
 function resetWarnings(jid, user) { warnings.delete(getWarningKey(jid, user)); }
-
-function isOwner(sender) {
-  return Boolean(OWNER_NUMBER && getNumber(sender) === OWNER_NUMBER);
-}
+function isOwner(sender) { return Boolean(OWNER_NUMBER && getNumber(sender) === OWNER_NUMBER); }
 
 async function sendReply(sock, jid, msg, text) {
   return sock.sendMessage(jid, { text: String(text) }, { quoted: msg });
@@ -109,7 +106,6 @@ async function handleCommand(sock, msg) {
   const reply = text => sendReply(sock, jid, msg, text);
   console.log('CMD:', command, 'FROM:', sender);
 
-  // GENERAL
   if (command === 'menu' || command === 'help') return reply(getMenu());
   if (command === 'ping') return reply('Pong! WA TOOL BOT is online.');
   if (command === 'alive') return reply('🟢 WA TOOL BOT IS ALIVE!');
@@ -159,7 +155,6 @@ async function handleCommand(sock, msg) {
     return reply(items[Math.floor(Math.random() * items.length)]);
   }
 
-  // OWNER
   if (command === 'setbio') {
     if (!isOwner(sender)) return reply('Owner only.');
     if (!args) return reply('Usage: .setbio New bio');
@@ -167,7 +162,6 @@ async function handleCommand(sock, msg) {
     return reply('Bio updated.');
   }
 
-  // GROUP-ONLY GATE
   const groupCommands = ['add', 'kick', 'promote', 'demote', 'mute', 'unmute', 'tagall', 'hidetag', 'admins', 'members', 'groupinfo', 'subject', 'gcstatus', 'desc', 'link', 'revoke', 'group', 'warn', 'warnings', 'resetwarn', 'antilink', 'antispam', 'setrules', 'rules', 'count', 'delete'];
   if (!groupCommands.includes(command)) return;
   if (!jid.endsWith('@g.us')) return reply('Group only.');
@@ -354,12 +348,15 @@ async function moderateMessage(sock, msg) {
 async function startBot() {
   try {
     const { state, saveCreds } = await useMultiFileAuthState('./auth_info');
+    
     const sock = makeWASocket({
       auth: state,
       logger: pino({ level: 'silent' }),
       browser: ['WA TOOL BOT', 'Chrome', '3.0.0'],
       markOnlineOnConnect: false,
-      syncFullHistory: false
+      syncFullHistory: false,
+      connectTimeoutMs: 60000,
+      keepAliveIntervalMs: 30000
     });
 
     currentSocket = sock;
@@ -367,39 +364,49 @@ async function startBot() {
 
     sock.ev.on('connection.update', async update => {
       const { connection, lastDisconnect } = update;
-      if (connection === 'connecting') console.log('Connecting...');
       
+      if (connection === 'connecting') {
+        console.log('Connecting...');
+      }
+
       if (connection === 'open') {
-        pairingRequested = false;
         console.log('================================');
         console.log('WA TOOL BOT CONNECTED!');
         console.log('================================');
       }
 
-      if (!state.creds.registered && PHONE_NUMBER && !pairingRequested) {
-        pairingRequested = true;
-        try {
-          await sleep(3000); 
-          const code = await sock.requestPairingCode(PHONE_NUMBER.replace(/\D/g, ''));
-          console.log('YOUR PAIRING CODE:', code);
-        } catch (err) {
-          pairingRequested = false;
-          console.error('Pairing error:', err.message);
-        }
+      if (!state.creds.registered && PHONE_NUMBER && !pairingCodeRequested) {
+        pairingCodeRequested = true;
+        setTimeout(async () => {
+          try {
+            const code = await sock.requestPairingCode(PHONE_NUMBER.replace(/\D/g, ''));
+            console.log('\n====================================');
+            console.log('YOUR PAIRING CODE:', code);
+            console.log('ENTER THIS ON YOUR PHONE NOW.');
+            console.log('====================================\n');
+          } catch (err) {
+            pairingCodeRequested = false;
+            console.error('Pairing error:', err.message);
+          }
+        }, 5000);
       }
 
       if (connection === 'close') {
-        currentSocket = null;
         const status = lastDisconnect?.error?.output?.statusCode;
+        
+        if (status === 428 || status === DisconnectReason.restartRequired) {
+          console.log('Waiting for pairing to complete...');
+          startBot(); 
+          return;
+        }
+
         if (status === DisconnectReason.loggedOut) {
-          console.log('Logged out.');
+          console.log('Logged out. Delete auth_info folder.');
           process.exit(1);
         }
-        console.log('Reconnecting in 5s...');
-        pairingRequested = false;
-        if (!reconnectTimer) {
-          reconnectTimer = setTimeout(() => { reconnectTimer = null; startBot(); }, 5000);
-        }
+        
+        console.log('Connection dropped. Reconnecting in 5s...');
+        setTimeout(() => startBot(), 5000);
       }
     });
 
@@ -416,9 +423,7 @@ async function startBot() {
     });
   } catch (error) {
     console.error('START ERR:', error);
-    if (!reconnectTimer) {
-      reconnectTimer = setTimeout(() => { reconnectTimer = null; startBot(); }, 5000);
-    }
+    setTimeout(() => startBot(), 5000);
   }
 }
 
@@ -427,12 +432,9 @@ if (process.env.PORT) {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
     res.end('WA TOOL BOT is running!');
   }).listen(Number(process.env.PORT), '0.0.0.0', () => {
-    console.log('Health server started.');
+    console.log('Health server started on port', process.env.PORT);
   });
 }
-
-if (!PHONE_NUMBER) console.log('WARNING: PHONE_NUMBER missing.');
-if (!OWNER_NUMBER) console.log('WARNING: OWNER_NUMBER missing.');
 
 console.log('Starting WA TOOL BOT V3...');
 startBot().catch(console.error);
