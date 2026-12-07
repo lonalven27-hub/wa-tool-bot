@@ -1,440 +1,657 @@
-import makeWASocket, { useMultiFileAuthState, DisconnectReason } from '@whiskeysockets/baileys';
+
+import 'dotenv/config';
+
+import * as baileys from '@whiskeysockets/baileys';
+import { Bot } from 'grammy';
 import pino from 'pino';
+
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import http from 'node:http';
 
 // ==========================================
-// CHANGE THESE TO YOUR ACTUAL NUMBERS
-// NO + SIGN, NO SPACES. Example: 2348012345678
-// ==========================================
-const PHONE_NUMBER = "2348012345678"; 
-const OWNER_NUMBER = "2348012345678"; 
+// CONFIGURATION
 // ==========================================
 
-const PREFIX = '.';
-const START_TIME = Date.now();
+const BOT_TOKEN = process.env.BOT_TOKEN;
+const PORT = Number(process.env.PORT || 3000);
 
-let pairingCodeRequested = false;
-let currentSocket = null;
-
-const groupSettings = new Map();
-const warnings = new Map();
-const spamTracker = new Map();
-
-const cleanJid = jid => (jid || '').split(':')[0];
-const getNumber = jid => (jid || '').split('@')[0].replace(/\D/g, '');
-
-function getText(msg) {
-  const m = msg.message || {};
-  return (
-    m.conversation ||
-    m.extendedTextMessage?.text ||
-    m.imageMessage?.caption ||
-    m.videoMessage?.caption ||
-    m.documentMessage?.caption ||
-    ''
-  ).trim();
+if (!BOT_TOKEN) {
+    throw new Error('BOT_TOKEN is missing from environment variables.');
 }
 
-function getTargets(msg, args) {
-  const context = msg.message?.extendedTextMessage?.contextInfo;
-  if (context?.mentionedJid?.length) return context.mentionedJid;
-  if (context?.participant) return [context.participant];
-  const number = args.replace(/\D/g, '');
-  if (number.length >= 7) return [`${number}@s.whatsapp.net`];
-  return [];
+const makeWASocket =
+    baileys.default?.default ||
+    baileys.default ||
+    baileys.makeWASocket;
+
+const useMultiFileAuthState =
+    baileys.useMultiFileAuthState;
+
+const DisconnectReason =
+    baileys.DisconnectReason;
+
+if (!makeWASocket || !useMultiFileAuthState) {
+    throw new Error('Baileys initialization failed.');
 }
 
-function getSettings(jid) {
-  if (!groupSettings.has(jid)) {
-    groupSettings.set(jid, {
-      antilink: false,
-      antispam: false,
-      rules: 'Be respectful and follow the group rules.'
-    });
-  }
-  return groupSettings.get(jid);
+const bot = new Bot(BOT_TOKEN);
+
+const logger = pino({
+    level: 'silent'
+});
+
+const SESSION_DIR = path.join(
+    process.cwd(),
+    'sessions'
+);
+
+await fs.mkdir(SESSION_DIR, {
+    recursive: true
+});
+
+// One WhatsApp session per Telegram user.
+const sessions = new Map();
+
+// ==========================================
+// UTILITIES
+// ==========================================
+
+function sessionPath(userId) {
+    return path.join(SESSION_DIR, String(userId));
 }
 
-function getWarningKey(jid, user) { return `${jid}:${cleanJid(user)}`; }
-function getWarnings(jid, user) { return warnings.get(getWarningKey(jid, user)) || 0; }
-function addWarning(jid, user) {
-  const key = getWarningKey(jid, user);
-  const count = getWarnings(jid, user) + 1;
-  warnings.set(key, count);
-  return count;
-}
-function resetWarnings(jid, user) { warnings.delete(getWarningKey(jid, user)); }
-function isOwner(sender) { return Boolean(OWNER_NUMBER && getNumber(sender) === OWNER_NUMBER); }
-
-async function sendReply(sock, jid, msg, text) {
-  return sock.sendMessage(jid, { text: String(text) }, { quoted: msg });
+function getStatusCode(error) {
+    return (
+        error?.output?.statusCode ??
+        error?.statusCode ??
+        null
+    );
 }
 
-function formatRuntime() {
-  const seconds = Math.floor((Date.now() - START_TIME) / 1000);
-  const days = Math.floor(seconds / 86400);
-  const hours = Math.floor((seconds % 86400) / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
-  return `${days}d ${hours}h ${minutes}m ${seconds % 60}s`;
-}
-
-function getMenu() {
-  return `
-╭━━━〔 WA TOOL BOT V3 〕━━━╮
-GENERAL: .menu .ping .alive .owner .runtime .server .time .info .echo .dice .flip .joke .fact .quote .8ball .choose .truth .dare .riddle .compliment
-GROUP: .add .kick .promote .demote .mute .unmute .tagall .hidetag .admins .members .groupinfo .subject .gcstatus .desc .link .revoke .group open/close
-MODERATION: .warn .warnings .resetwarn .antilink on/off .antispam on/off .delete
-RULES: .setrules .rules
-OWNER: .setbio .broadcast
-╰━━━━━━━━━━━━━━━━━━━━━━╯
-Prefix: . | Bot: WA TOOL BOT
-`;
-}
-
-async function handleCommand(sock, msg) {
-  const jid = msg.key.remoteJid;
-  const sender = msg.key.participant || jid;
-  const text = getText(msg);
-
-  if (!text.startsWith(PREFIX)) return;
-
-  const parts = text.slice(PREFIX.length).trim().split(/\s+/);
-  const command = (parts.shift() || '').toLowerCase();
-  const args = parts.join(' ');
-  if (!command) return;
-
-  const reply = text => sendReply(sock, jid, msg, text);
-  console.log('CMD:', command, 'FROM:', sender);
-
-  if (command === 'menu' || command === 'help') return reply(getMenu());
-  if (command === 'ping') return reply('Pong! WA TOOL BOT is online.');
-  if (command === 'alive') return reply('🟢 WA TOOL BOT IS ALIVE!');
-  if (command === 'owner') return reply(OWNER_NUMBER ? `Owner: https://wa.me/${OWNER_NUMBER}` : 'Owner not set.');
-  if (command === 'runtime') return reply('Runtime: ' + formatRuntime());
-  if (command === 'server') return reply(`Node: ${process.version}\nPlatform: ${process.platform}\nUptime: ${formatRuntime()}`);
-  if (command === 'time') return reply(new Date().toLocaleString());
-  if (command === 'echo') return reply(args || 'Usage: .echo Hello');
-  if (command === 'dice') return reply('🎲 ' + (Math.floor(Math.random() * 6) + 1));
-  if (command === 'flip') return reply(Math.random() < 0.5 ? 'Heads!' : 'Tails!');
-
-  if (command === 'joke') {
-    const items = ['Why do programmers prefer dark mode? Because light attracts bugs.', 'There are 10 types of people: binary and non-binary.'];
-    return reply(items[Math.floor(Math.random() * items.length)]);
-  }
-  if (command === 'fact') {
-    const items = ['Octopuses have three hearts.', 'Bananas are botanically berries.'];
-    return reply(items[Math.floor(Math.random() * items.length)]);
-  }
-  if (command === 'quote') {
-    const items = ['Great things take time.', 'Small steps lead to big achievements.'];
-    return reply(items[Math.floor(Math.random() * items.length)]);
-  }
-  if (command === '8ball') {
-    const items = ['Yes!', 'No.', 'Ask again later.', 'Absolutely!', 'Maybe!'];
-    return reply(items[Math.floor(Math.random() * items.length)]);
-  }
-  if (command === 'choose') {
-    const opts = args.split('|').map(x => x.trim()).filter(Boolean);
-    if (opts.length < 2) return reply('Example: .choose Football | Basketball');
-    return reply('My choice: ' + opts[Math.floor(Math.random() * opts.length)]);
-  }
-  if (command === 'truth') {
-    const items = ['What is your biggest dream?', 'What is your funniest memory?'];
-    return reply(items[Math.floor(Math.random() * items.length)]);
-  }
-  if (command === 'dare') {
-    const items = ['Tell everyone a funny story.', 'Name three things you are grateful for.'];
-    return reply(items[Math.floor(Math.random() * items.length)]);
-  }
-  if (command === 'riddle') {
-    const items = ['What has keys but cannot open locks? A piano.', 'What gets wetter as it dries? A towel.'];
-    return reply(items[Math.floor(Math.random() * items.length)]);
-  }
-  if (command === 'compliment') {
-    const items = ['You have great potential!', 'Keep being creative!'];
-    return reply(items[Math.floor(Math.random() * items.length)]);
-  }
-
-  if (command === 'setbio') {
-    if (!isOwner(sender)) return reply('Owner only.');
-    if (!args) return reply('Usage: .setbio New bio');
-    await sock.updateProfileStatus(args);
-    return reply('Bio updated.');
-  }
-
-  const groupCommands = ['add', 'kick', 'promote', 'demote', 'mute', 'unmute', 'tagall', 'hidetag', 'admins', 'members', 'groupinfo', 'subject', 'gcstatus', 'desc', 'link', 'revoke', 'group', 'warn', 'warnings', 'resetwarn', 'antilink', 'antispam', 'setrules', 'rules', 'count', 'delete'];
-  if (!groupCommands.includes(command)) return;
-  if (!jid.endsWith('@g.us')) return reply('Group only.');
-
-  const metadata = await sock.groupMetadata(jid);
-  const settings = getSettings(jid);
-  const senderData = metadata.participants.find(p => cleanJid(p.id) === cleanJid(sender));
-  const botData = metadata.participants.find(p => cleanJid(p.id) === cleanJid(sock.user.id));
-  const senderAdmin = Boolean(senderData?.admin);
-  const botAdmin = Boolean(botData?.admin);
-
-  const requireAdmin = async () => {
-    if (!senderAdmin) throw new Error('Admin only.');
-    if (!botAdmin) throw new Error('Make bot admin first.');
-  };
-
-  if (command === 'count') return reply(`Members: ${metadata.participants.length}`);
-  if (command === 'members') {
-    const list = metadata.participants.map((p, i) => `${i + 1}. ${p.id.split('@')[0]}`);
-    return reply(`MEMBERS (${list.length})\n\n${list.join('\n')}`);
-  }
-  if (command === 'groupinfo') {
-    const admins = metadata.participants.filter(p => p.admin).length;
-    return reply(`Name: ${metadata.subject}\nMembers: ${metadata.participants.length}\nAdmins: ${admins}\nDesc:\n${metadata.desc || 'Not set'}`);
-  }
-  if (command === 'desc') return reply(metadata.desc || 'No desc.');
-  if (command === 'rules') return reply('RULES\n\n' + settings.rules);
-  if (command === 'admins') {
-    const admins = metadata.participants.filter(p => p.admin);
-    return sock.sendMessage(jid, { text: 'ADMINS\n\n' + admins.map(p => `@${p.id.split('@')[0]}`).join('\n'), mentions: admins.map(p => p.id) });
-  }
-
-  if (command === 'add') {
-    await requireAdmin();
-    const num = args.replace(/\D/g, '');
-    if (num.length < 7) return reply('Usage: .add 2348012345678');
-    const res = await sock.groupParticipantsUpdate(jid, [`${num}@s.whatsapp.net`], 'add');
-    return reply('Result:\n' + JSON.stringify(res));
-  }
-
-  if (['kick', 'promote', 'demote'].includes(command)) {
-    await requireAdmin();
-    const targets = getTargets(msg, args);
-    if (!targets.length) return reply(`Usage: .${command} @user`);
-    const action = { kick: 'remove', promote: 'promote', demote: 'demote' }[command];
-    await sock.groupParticipantsUpdate(jid, targets, action);
-    return reply(`${command.toUpperCase()} processed.`);
-  }
-
-  if (['mute', 'unmute'].includes(command)) {
-    await requireAdmin();
-    await sock.groupSettingUpdate(jid, command === 'mute' ? 'announcement' : 'not_announcement');
-    return reply(command === 'mute' ? 'Muted.' : 'Unmuted.');
-  }
-
-  if (['tagall', 'hidetag'].includes(command)) {
-    await requireAdmin();
-    const mentions = metadata.participants.map(p => p.id);
-    return sock.sendMessage(jid, { text: `ANNOUNCEMENT\n\n${mentions.map(m => `@${m.split('@')[0]}`).join('\n')}`, mentions });
-  }
-
-  if (command === 'subject') {
-    await requireAdmin();
-    if (!args) return reply('Usage: .subject New name');
-    await sock.groupUpdateSubject(jid, args);
-    return reply('Name updated.');
-  }
-
-  if (command === 'gcstatus') {
-    await requireAdmin();
-    if (!args) return reply('Usage: .gcstatus New desc');
-    await sock.groupUpdateDescription(jid, args);
-    return reply('Desc updated.');
-  }
-
-  if (command === 'link') {
-    await requireAdmin();
-    const code = await sock.groupInviteCode(jid);
-    return reply('https://chat.whatsapp.com/' + code);
-  }
-
-  if (command === 'revoke') {
-    await requireAdmin();
-    await sock.groupRevokeInvite(jid);
-    return reply('Link reset.');
-  }
-
-  if (command === 'group') {
-    await requireAdmin();
-    if (args === 'close') { await sock.groupSettingUpdate(jid, 'locked'); return reply('Closed.'); }
-    if (args === 'open') { await sock.groupSettingUpdate(jid, 'unlocked'); return reply('Opened.'); }
-    return reply('Usage: .group open/close');
-  }
-
-  if (command === 'setrules') {
-    await requireAdmin();
-    if (!args) return reply('Usage: .setrules Rule 1');
-    settings.rules = args;
-    return reply('Rules updated.');
-  }
-
-  if (command === 'warn') {
-    await requireAdmin();
-    const target = getTargets(msg, args)[0];
-    if (!target) return reply('Mention a member.');
-    const count = addWarning(jid, target);
-    return reply(`⚠️ WARNING\nMember: ${getNumber(target)}\nWarnings: ${count}/3`);
-  }
-
-  if (command === 'warnings') {
-    const target = getTargets(msg, args)[0] || sender;
-    return reply(`Member: ${getNumber(target)}\nWarnings: ${getWarnings(jid, target)}/3`);
-  }
-
-  if (command === 'resetwarn') {
-    await requireAdmin();
-    const target = getTargets(msg, args)[0];
-    if (!target) return reply('Mention a member.');
-    resetWarnings(jid, target);
-    return reply('Warnings reset.');
-  }
-
-  if (command === 'antilink') {
-    await requireAdmin();
-    if (args === 'on') { settings.antilink = true; return reply('Anti-link ON.'); }
-    if (args === 'off') { settings.antilink = false; return reply('Anti-link OFF.'); }
-    return reply('Usage: .antilink on/off');
-  }
-
-  if (command === 'antispam') {
-    await requireAdmin();
-    if (args === 'on') { settings.antispam = true; return reply('Anti-spam ON.'); }
-    if (args === 'off') { settings.antispam = false; return reply('Anti-spam OFF.'); }
-    return reply('Usage: .antispam on/off');
-  }
-
-  if (command === 'delete') {
-    await requireAdmin();
-    const quoted = msg.message?.extendedTextMessage?.contextInfo?.stanzaId;
-    const participant = msg.message?.extendedTextMessage?.contextInfo?.participant;
-    if (!quoted || !participant) return reply('Reply to a message with .delete');
-    await sock.sendMessage(jid, { delete: { remoteJid: jid, fromMe: false, id: quoted, participant } });
-    return;
-  }
-}
-
-async function moderateMessage(sock, msg) {
-  const jid = msg.key.remoteJid;
-  if (!jid?.endsWith('@g.us')) return;
-  if (!msg.message || msg.key.fromMe) return;
-
-  const sender = msg.key.participant || jid;
-  const text = getText(msg);
-  const settings = getSettings(jid);
-  const metadata = await sock.groupMetadata(jid);
-
-  const senderData = metadata.participants.find(p => cleanJid(p.id) === cleanJid(sender));
-  const botData = metadata.participants.find(p => cleanJid(p.id) === cleanJid(sock.user.id));
-
-  if (senderData?.admin || cleanJid(sender) === cleanJid(sock.user.id)) return;
-  if (!botData?.admin) return;
-
-  if (settings.antilink && /(?:https?:\/\/|www\.|chat\.whatsapp\.com\/)/i.test(text)) {
-    await sock.sendMessage(jid, { delete: msg.key });
-    return sock.sendMessage(jid, { text: `Link removed.` });
-  }
-
-  if (settings.antispam) {
-    const key = `${jid}:${cleanJid(sender)}`;
-    const now = Date.now();
-    const previous = spamTracker.get(key) || [];
-    const recent = previous.filter(t => now - t < 5000);
-    recent.push(now);
-    spamTracker.set(key, recent);
-
-    if (recent.length >= 5) {
-      await sock.sendMessage(jid, { delete: msg.key });
-      spamTracker.set(key, []);
-      await sock.sendMessage(jid, { text: 'Slow down.' });
+async function notify(userId, message) {
+    try {
+        await bot.api.sendMessage(
+            Number(userId),
+            message
+        );
+    } catch (error) {
+        console.error(
+            'Telegram notification failed:',
+            error.message
+        );
     }
-  }
 }
 
-async function startBot() {
-  try {
-    const { state, saveCreds } = await useMultiFileAuthState('./auth_info');
-    
+function waitForConnecting(sock, timeout = 15000) {
+    return new Promise((resolve, reject) => {
+        let finished = false;
+
+        const cleanup = () => {
+            clearTimeout(timer);
+
+            sock.ev.removeListener(
+                'connection.update',
+                onUpdate
+            );
+        };
+
+        const onUpdate = ({ connection, qr }) => {
+            if (connection === 'connecting' || qr) {
+                if (finished) return;
+
+                finished = true;
+                cleanup();
+                resolve();
+            }
+        };
+
+        const timer = setTimeout(() => {
+            if (finished) return;
+
+            finished = true;
+            cleanup();
+
+            reject(
+                new Error('WhatsApp connection timed out.')
+            );
+        }, timeout);
+
+        sock.ev.on(
+            'connection.update',
+            onUpdate
+        );
+    });
+}
+
+// ==========================================
+// WHATSAPP CONNECTION
+// ==========================================
+
+async function connectWhatsApp(
+    userId,
+    phoneNumber = null,
+    restoring = false
+) {
+    userId = String(userId);
+
+    const authFolder = sessionPath(userId);
+
+    await fs.mkdir(authFolder, {
+        recursive: true
+    });
+
+    const { state, saveCreds } =
+        await useMultiFileAuthState(authFolder);
+
     const sock = makeWASocket({
-      auth: state,
-      logger: pino({ level: 'silent' }),
-      browser: ['WA TOOL BOT', 'Chrome', '3.0.0'],
-      markOnlineOnConnect: false,
-      syncFullHistory: false,
-      connectTimeoutMs: 60000,
-      keepAliveIntervalMs: 30000
+        auth: state,
+
+        logger,
+
+        browser: [
+            'MY WA HOST',
+            'Chrome',
+            '1.0.0'
+        ],
+
+        markOnlineOnConnect: false,
+
+        syncFullHistory: false,
+
+        connectTimeoutMs: 60000,
+
+        defaultQueryTimeoutMs: 60000,
+
+        keepAliveIntervalMs: 25000
     });
 
-    currentSocket = sock;
-    sock.ev.on('creds.update', saveCreds);
+    const record = {
+        sock,
+        state,
+        connected: false,
+        stopped: false,
+        reconnecting: false
+    };
 
-    sock.ev.on('connection.update', async update => {
-      const { connection, lastDisconnect } = update;
-      
-      if (connection === 'connecting') {
-        console.log('Connecting...');
-      }
+    sessions.set(userId, record);
 
-      if (connection === 'open') {
-        console.log('================================');
-        console.log('WA TOOL BOT CONNECTED!');
-        console.log('================================');
-      }
-
-      if (!state.creds.registered && PHONE_NUMBER && !pairingCodeRequested) {
-        pairingCodeRequested = true;
-        setTimeout(async () => {
-          try {
-            const code = await sock.requestPairingCode(PHONE_NUMBER.replace(/\D/g, ''));
-            console.log('\n====================================');
-            console.log('YOUR PAIRING CODE:', code);
-            console.log('ENTER THIS ON YOUR PHONE NOW.');
-            console.log('====================================\n');
-          } catch (err) {
-            pairingCodeRequested = false;
-            console.error('Pairing error:', err.message);
-          }
-        }, 5000);
-      }
-
-      if (connection === 'close') {
-        const status = lastDisconnect?.error?.output?.statusCode;
-        
-        if (status === 428 || status === DisconnectReason.restartRequired) {
-          console.log('Waiting for pairing to complete...');
-          startBot(); 
-          return;
-        }
-
-        if (status === DisconnectReason.loggedOut) {
-          console.log('Logged out. Delete auth_info folder.');
-          process.exit(1);
-        }
-        
-        console.log('Connection dropped. Reconnecting in 5s...');
-        setTimeout(() => startBot(), 5000);
-      }
-    });
-
-    sock.ev.on('messages.upsert', async ({ messages }) => {
-      for (const msg of messages) {
+    // Save WhatsApp authentication updates.
+    sock.ev.on('creds.update', async () => {
         try {
-          if (!msg.message || msg.key.fromMe) continue;
-          await moderateMessage(sock, msg);
-          await handleCommand(sock, msg);
+            await saveCreds();
         } catch (error) {
-          console.error('ERR:', error.message);
+            console.error(
+                'Session save error:',
+                error.message
+            );
         }
-      }
     });
-  } catch (error) {
-    console.error('START ERR:', error);
-    setTimeout(() => startBot(), 5000);
-  }
+
+    // ======================================
+    // CONNECTION EVENTS
+    // ======================================
+
+    sock.ev.on(
+        'connection.update',
+        async (update) => {
+            const {
+                connection,
+                lastDisconnect
+            } = update;
+
+            if (sessions.get(userId) !== record) {
+                return;
+            }
+
+            if (connection === 'open') {
+                record.connected = true;
+
+                console.log(
+                    `WhatsApp connected: ${userId}`
+                );
+
+                await notify(
+                    userId,
+                    '✅ Your WhatsApp is connected successfully!'
+                );
+            }
+
+            if (connection === 'close') {
+                record.connected = false;
+
+                if (record.stopped) return;
+
+                const statusCode = getStatusCode(
+                    lastDisconnect?.error
+                );
+
+                console.log(
+                    `WhatsApp disconnected: ${userId}`,
+                    statusCode
+                );
+
+                // Logged out sessions must be paired again.
+                if (
+                    statusCode === DisconnectReason.loggedOut
+                ) {
+                    record.stopped = true;
+
+                    sessions.delete(userId);
+
+                    await fs.rm(authFolder, {
+                        recursive: true,
+                        force: true
+                    });
+
+                    await notify(
+                        userId,
+                        '❌ WhatsApp logged out. Please use /pair to connect again.'
+                    );
+
+                    return;
+                }
+
+                // Prevent duplicate reconnection attempts.
+                if (record.reconnecting) return;
+
+                record.reconnecting = true;
+
+                sessions.delete(userId);
+
+                const delay =
+                    statusCode === DisconnectReason.restartRequired
+                        ? 1000
+                        : 5000;
+
+                console.log(
+                    `Reconnecting ${userId} in ${delay}ms`
+                );
+
+                setTimeout(async () => {
+                    try {
+                        if (sessions.has(userId)) return;
+
+                        await connectWhatsApp(
+                            userId,
+                            null,
+                            true
+                        );
+                    } catch (error) {
+                        console.error(
+                            'Reconnect failed:',
+                            error.message
+                        );
+                    }
+                }, delay);
+            }
+        }
+    );
+
+    // ======================================
+    // PAIRING CODE
+    // ======================================
+
+    if (phoneNumber && !state.creds.registered) {
+        try {
+            await waitForConnecting(sock);
+
+            const code = await sock.requestPairingCode(
+                phoneNumber
+            );
+
+            await bot.api.sendMessage(
+                Number(userId),
+                [
+                    '🔐 WHATSAPP PAIRING CODE',
+                    '',
+                    `Your code: ${code}`,
+                    '',
+                    'Open WhatsApp on your phone.',
+                    'Go to Linked Devices.',
+                    'Choose Link with phone number instead.',
+                    'Enter the code above.',
+                    '',
+                    'Never share this code with anyone.'
+                ].join('\n')
+            );
+
+            console.log(
+                `Pairing code generated for user ${userId}`
+            );
+
+        } catch (error) {
+            console.error(
+                'Pairing error:',
+                error.message
+            );
+
+            await notify(
+                userId,
+                '❌ Pairing failed. Please try /pair again later.'
+            );
+
+            record.stopped = true;
+
+            if (sessions.get(userId) === record) {
+                sessions.delete(userId);
+            }
+
+            sock.end(error);
+        }
+    }
+
+    return record;
 }
 
-if (process.env.PORT) {
-  http.createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/plain' });
-    res.end('WA TOOL BOT is running!');
-  }).listen(Number(process.env.PORT), '0.0.0.0', () => {
-    console.log('Health server started on port', process.env.PORT);
-  });
+// ==========================================
+// TELEGRAM PRIVATE CHAT CHECK
+// ==========================================
+
+function privateOnly(ctx) {
+    return ctx.chat?.type === 'private';
 }
 
-console.log('Starting WA TOOL BOT V3...');
-startBot().catch(console.error);
+// ==========================================
+// /START
+// ==========================================
+
+bot.command('start', async (ctx) => {
+    if (!privateOnly(ctx)) {
+        return ctx.reply(
+            'Please use this bot in a private chat.'
+        );
+    }
+
+    await ctx.reply(
+        [
+            '🚀 MY WA HOST',
+            '',
+            'Welcome to your WhatsApp hosting bot.',
+            '',
+            'Available commands:',
+            '',
+            '/pair 234XXXXXXXXXX - Pair WhatsApp',
+            '/status - Connection status',
+            '/logout - Disconnect WhatsApp',
+            '/help - Help information',
+            '',
+            'Each Telegram user gets a separate session.'
+        ].join('\n')
+    );
+});
+
+// ==========================================
+// /HELP
+// ==========================================
+
+bot.command('help', async (ctx) => {
+    if (!privateOnly(ctx)) return;
+
+    await ctx.reply(
+        [
+            '📖 MY WA HOST HELP',
+            '',
+            '/pair 234XXXXXXXXXX',
+            'Connect your own WhatsApp account.',
+            '',
+            '/status',
+            'Check your connection.',
+            '',
+            '/logout',
+            'Disconnect your WhatsApp account.',
+            '',
+            'Use your country code with your phone number.',
+            'Do not include +, spaces or dashes.'
+        ].join('\n')
+    );
+});
+
+// ==========================================
+// /PAIR
+// ==========================================
+
+bot.command('pair', async (ctx) => {
+    if (!privateOnly(ctx)) return;
+
+    const userId = String(ctx.from.id);
+
+    const phoneNumber = String(
+        ctx.match || ''
+    ).replace(/\D/g, '');
+
+    if (
+        phoneNumber.length < 10 ||
+        phoneNumber.length > 15
+    ) {
+        return ctx.reply(
+            '❌ Invalid phone number.\n\nExample: /pair 2348012345678'
+        );
+    }
+
+    const existing = sessions.get(userId);
+
+    if (existing?.state.creds.registered) {
+        return ctx.reply(
+            '⚠️ You already have a registered WhatsApp session. Use /status or /logout first.'
+        );
+    }
+
+    if (existing) {
+        existing.stopped = true;
+
+        sessions.delete(userId);
+
+        existing.sock.end(
+            new Error('Starting a new pairing request')
+        );
+    }
+
+    await ctx.reply(
+        '⏳ Connecting to WhatsApp. Please wait...'
+    );
+
+    try {
+        await connectWhatsApp(
+            userId,
+            phoneNumber
+        );
+    } catch (error) {
+        console.error(
+            'Pair command error:',
+            error.message
+        );
+
+        await ctx.reply(
+            '❌ Could not start pairing. Check the server logs and try again.'
+        );
+    }
+});
+
+// ==========================================
+// /STATUS
+// ==========================================
+
+bot.command('status', async (ctx) => {
+    if (!privateOnly(ctx)) return;
+
+    const userId = String(ctx.from.id);
+
+    const record = sessions.get(userId);
+
+    if (!record) {
+        return ctx.reply(
+            '❌ No active WhatsApp session.\n\nUse /pair to connect.'
+        );
+    }
+
+    if (record.connected) {
+        return ctx.reply(
+            '🟢 WhatsApp is connected successfully.'
+        );
+    }
+
+    if (record.state.creds.registered) {
+        return ctx.reply(
+            '🟡 WhatsApp session exists. Connection is starting or reconnecting.'
+        );
+    }
+
+    return ctx.reply(
+        '🟡 Pairing is waiting for completion.'
+    );
+});
+
+// ==========================================
+// /LOGOUT
+// ==========================================
+
+bot.command('logout', async (ctx) => {
+    if (!privateOnly(ctx)) return;
+
+    const userId = String(ctx.from.id);
+
+    const record = sessions.get(userId);
+
+    if (!record) {
+        return ctx.reply(
+            'No active session found.'
+        );
+    }
+
+    record.stopped = true;
+
+    sessions.delete(userId);
+
+    try {
+        await record.sock.logout();
+    } catch (error) {
+        console.error(
+            'Logout error:',
+            error.message
+        );
+    }
+
+    await fs.rm(sessionPath(userId), {
+        recursive: true,
+        force: true
+    });
+
+    await ctx.reply(
+        '✅ Your WhatsApp session has been disconnected.'
+    );
+});
+
+// ==========================================
+// RESTORE SAVED SESSIONS
+// ==========================================
+
+async function restoreSessions() {
+    console.log('Checking saved WhatsApp sessions...');
+
+    const folders = await fs.readdir(
+        SESSION_DIR,
+        { withFileTypes: true }
+    );
+
+    for (const folder of folders) {
+        if (!folder.isDirectory()) continue;
+
+        const userId = folder.name;
+
+        if (!/^\d+$/.test(userId)) continue;
+
+        try {
+            const { state } =
+                await useMultiFileAuthState(
+                    sessionPath(userId)
+                );
+
+            if (!state.creds.registered) {
+                console.log(
+                    `Skipping incomplete session: ${userId}`
+                );
+
+                continue;
+            }
+
+            console.log(
+                `Restoring session: ${userId}`
+            );
+
+            await connectWhatsApp(
+                userId,
+                null,
+                true
+            );
+
+        } catch (error) {
+            console.error(
+                `Session restore failed: ${userId}`,
+                error.message
+            );
+        }
+    }
+}
+
+// ==========================================
+// HEALTH SERVER
+// ==========================================
+
+const server = http.createServer((req, res) => {
+    if (req.url === '/health') {
+        res.writeHead(200, {
+            'Content-Type': 'application/json'
+        });
+
+        return res.end(
+            JSON.stringify({
+                status: 'online',
+                application: 'MY WA HOST',
+                telegram: 'running',
+                activeSessions: sessions.size
+            })
+        );
+    }
+
+    res.writeHead(200, {
+        'Content-Type': 'text/plain'
+    });
+
+    res.end('MY WA HOST is running.');
+});
+
+server.listen(PORT, '0.0.0.0', () => {
+    console.log(
+        `Health server running on port ${PORT}`
+    );
+});
+
+// ==========================================
+// START TELEGRAM BOT
+// ==========================================
+
+bot.catch((error) => {
+    console.error(
+        'Telegram error:',
+        error.message
+    );
+});
+
+await bot.api.setMyCommands([
+    { command: 'start', description: 'Start the bot' },
+    { command: 'pair', description: 'Pair WhatsApp' },
+    { command: 'status', description: 'Check connection' },
+    { command: 'logout', description: 'Disconnect WhatsApp' },
+    { command: 'help', description: 'Show help' }
+]);
+
+console.log('Starting MY WA HOST...');
+
+await restoreSessions();
+
+bot.start({
+    onStart: () => {
+        console.log('Telegram bot is running!');
+    }
+});
