@@ -1,6 +1,4 @@
-
 import 'dotenv/config';
-
 import makeWASocket, {
   DisconnectReason,
   useMultiFileAuthState
@@ -18,34 +16,43 @@ import http from 'node:http';
 
 const TOKEN = process.env.BOT_TOKEN;
 const PORT = Number(process.env.PORT || 3000);
-const DATA_DIR = process.env.DATA_DIR || './sessions';
+const DATA_DIR = path.resolve(process.env.DATA_DIR || './sessions');
 
-if (!TOKEN) throw new Error('BOT_TOKEN is missing');
+if (!TOKEN) {
+  throw new Error('BOT_TOKEN is missing from environment variables.');
+}
+
+if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
+  throw new Error('PORT is invalid.');
+}
 
 const bot = new Bot(TOKEN);
 const logger = pino({ level: 'silent' });
-const SESSION_DIR = path.resolve(DATA_DIR);
 
-await fs.mkdir(SESSION_DIR, { recursive: true });
+await fs.mkdir(DATA_DIR, { recursive: true });
 
 const sessions = new Map();
 const locks = new Set();
 const reconnectTimers = new Map();
+const groupSettings = new Map();
+const groupWarnings = new Map();
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-
-const getPath = id => path.join(SESSION_DIR, String(id));
-
-const getCode = error =>
-  error?.output?.statusCode ??
-  error?.statusCode ??
-  null;
+const authPathFor = id => path.join(DATA_DIR, String(id));
+const getRecord = id => sessions.get(String(id));
+const statusCode = error =>
+  error?.output?.statusCode ?? error?.statusCode ?? null;
 
 const isPrivate = ctx => ctx.chat?.type === 'private';
 
+const cleanJid = jid => String(jid || '').split(':')[0];
+
+const digitsOnly = value =>
+  String(value || '').replace(/\D/g, '');
+
 async function sendTelegram(id, message) {
   try {
-    await bot.api.sendMessage(Number(id), message);
+    await bot.api.sendMessage(Number(id), String(message));
     return true;
   } catch (error) {
     console.error('[TELEGRAM SEND]', error.message);
@@ -53,65 +60,157 @@ async function sendTelegram(id, message) {
   }
 }
 
-function getRecord(id) {
-  return sessions.get(String(id));
-}
+// ==========================================
+// MENU
+// ==========================================
 
 function getMenu() {
   return [
     '🚀 MY WA HOST V3',
     '',
     'TELEGRAM COMMANDS',
-    '/start - Main menu',
-    '/help - Help',
     '/pair NUMBER - Pair WhatsApp',
     '/status - Connection status',
-    '/logout - Disconnect',
-    '/send NUMBER | MESSAGE - Send message',
-    '/ping - Test bot',
-    '/alive - Server status',
-    '/sessions - Your session',
-    '/jid - Your WhatsApp ID',
-    '/profile - WhatsApp profile',
-    '/groups - List groups',
-    '/contacts - Contact count',
-    '/owner - Bot information',
-    '/time - Current server time',
-    '/menu - Command menu',
+    '/logout - Disconnect WhatsApp',
+    '/send NUMBER | MSG - Send message',
+    '/menu - This menu',
     '',
-    'WHATSAPP COMMANDS',
-    '.menu',
-    '.help',
-    '.ping',
-    '.alive',
-    '.owner',
-    '.status',
-    '.time',
-    '.jid',
-    '.profile',
-    '.groups',
-    '.contacts',
-    '.info',
-    '.echo TEXT',
-    '.quote TEXT',
-    '.reverse TEXT',
-    '.upper TEXT',
-    '.lower TEXT',
-    '.count TEXT',
-    '.math EXPRESSION',
+    'WHATSAPP COMMANDS (Prefix: .)',
+    '--- GENERAL ---',
+    '.menu .help .ping .alive .status .time .jid .profile .info',
+    '.groups .contacts .math [expr] .echo [text] .quote [text]',
+    '.reverse [text] .upper [text] .lower [text] .count [text]',
+    '.dice .flip .8ball [q] .joke .fact .truth .dare .riddle',
+    '.compliment .insult .choose a|b .rate [text] .slap @user',
+    '.hug @user .wave .cry .laugh .dance .run .jump',
     '',
-    'Prefix: .'
+    '--- GROUP ADMIN ---',
+    '.add [num] .kick @user .promote @user .demote @user',
+    '.mute .unmute .group open .group close .link .revoke',
+    '.tagall .hidetag .subject [text] .desc [text]',
+    '.groupinfo .gstatus .members .admins .rules .setrules [text]',
+    '.warn @user .warnings @user .resetwarn @user',
+    '.antilink on/off .antispam on/off .delete (reply)'
   ].join('\n');
+}
+
+// ==========================================
+// SAFE MATH PARSER
+// ==========================================
+
+function calculateMath(expression) {
+  if (!expression || expression.length > 100) {
+    throw new Error('Invalid expression');
+  }
+
+  if (!/^[\d+\-*/().%\s]+$/.test(expression)) {
+    throw new Error('Only basic arithmetic supported.');
+  }
+
+  const tokens =
+    expression.match(/\d+(?:\.\d+)?|[()+\-*/%]/g) || [];
+
+  if (tokens.join('') !== expression.replace(/\s/g, '')) {
+    throw new Error('Invalid expression');
+  }
+
+  let index = 0;
+
+  function primary() {
+    const token = tokens[index++];
+
+    if (token === '(') {
+      const value = sum();
+
+      if (tokens[index++] !== ')') {
+        throw new Error('Missing bracket');
+      }
+
+      return value;
+    }
+
+    if (token === '-') return -primary();
+    if (token === '+') return primary();
+
+    const number = Number(token);
+
+    if (!Number.isFinite(number)) {
+      throw new Error('Invalid number');
+    }
+
+    return number;
+  }
+
+  function product() {
+    let value = primary();
+
+    while (['*', '/', '%'].includes(tokens[index])) {
+      const op = tokens[index++];
+      const next = primary();
+
+      if ((op === '/' || op === '%') && next === 0) {
+        throw new Error('Division by zero');
+      }
+
+      value =
+        op === '*' ? value * next :
+        op === '/' ? value / next :
+        value % next;
+    }
+
+    return value;
+  }
+
+  function sum() {
+    let value = product();
+
+    while (['+', '-'].includes(tokens[index])) {
+      const op = tokens[index++];
+      const next = product();
+
+      value = op === '+' ? value + next : value - next;
+    }
+
+    return value;
+  }
+
+  const result = sum();
+
+  if (index !== tokens.length || !Number.isFinite(result)) {
+    throw new Error('Invalid expression');
+  }
+
+  return result;
+}
+
+// ==========================================
+// GROUP SETTINGS
+// ==========================================
+
+function settingsFor(jid) {
+  if (!groupSettings.has(jid)) {
+    groupSettings.set(jid, {
+      antilink: false,
+      antispam: false,
+      rules: 'Be respectful.'
+    });
+  }
+
+  return groupSettings.get(jid);
 }
 
 // ==========================================
 // WHATSAPP CONNECTION
 // ==========================================
 
-async function connectWhatsApp(userId, phoneNumber = null) {
+async function connectWhatsApp(
+  userId,
+  phoneNumber = null,
+  reconnectCount = 0
+) {
   userId = String(userId);
 
-  const authPath = getPath(userId);
+  const authPath = authPathFor(userId);
 
   await fs.mkdir(authPath, { recursive: true });
 
@@ -121,7 +220,6 @@ async function connectWhatsApp(userId, phoneNumber = null) {
   const sock = makeWASocket({
     auth: state,
     logger,
-    browser: ['MY WA HOST', 'Chrome', '3.0.0'],
     markOnlineOnConnect: false,
     syncFullHistory: false,
     connectTimeoutMs: 60000,
@@ -135,16 +233,18 @@ async function connectWhatsApp(userId, phoneNumber = null) {
     phoneNumber,
     connected: false,
     stopped: false,
+    connectionState: 'connecting',
     pairingRequested: false,
     pairingCode: null,
-    reconnecting: false
+    pairingTimer: null,
+    reconnecting: false,
+    reconnectCount
   };
 
   sessions.set(userId, record);
 
   console.log(`[WA] Socket started for ${userId}`);
 
-  // Save credentials whenever they change.
   sock.ev.on('creds.update', async () => {
     try {
       await saveCreds();
@@ -157,106 +257,124 @@ async function connectWhatsApp(userId, phoneNumber = null) {
   // PAIRING CODE
   // ========================================
 
-  if (phoneNumber && !state.creds.registered) {
-    // Give the socket time to initialize before requesting.
-    (async () => {
-      await sleep(3000);
+  async function requestPairingCode() {
+    if (
+      !phoneNumber ||
+      state.creds.registered ||
+      record.stopped ||
+      record.pairingRequested ||
+      sessions.get(userId) !== record
+    ) {
+      return;
+    }
 
-      if (record.stopped) return;
-      if (sessions.get(userId) !== record) return;
-      if (record.pairingRequested) return;
+    record.pairingRequested = true;
 
-      record.pairingRequested = true;
+    try {
+      console.log(`[PAIR] Requesting code for ${userId}`);
 
-      try {
-        console.log(`[PAIR] Requesting code for ${userId}`);
+      const code = await sock.requestPairingCode(phoneNumber);
 
-        const code = await sock.requestPairingCode(phoneNumber);
-
-        record.pairingCode = code;
-
-        const delivered = await sendTelegram(
-          userId,
-          [
-            '🔐 MY WA HOST - PAIRING CODE',
-            '',
-            `YOUR CODE: ${code}`,
-            '',
-            'HOW TO LINK:',
-            '1. Open WhatsApp.',
-            '2. Open Linked Devices.',
-            '3. Select Link a Device.',
-            '4. Select Link with phone number instead.',
-            '5. Enter your pairing code.',
-            '',
-            '⚠️ Keep this code private.',
-            '',
-            'After linking, use /status.'
-          ].join('\n')
-        );
-
-        if (!delivered) {
-          console.error('[PAIR] Telegram delivery failed');
-        } else {
-          console.log(`[PAIR] Code delivered to ${userId}`);
-        }
-
-      } catch (error) {
-        console.error('[PAIR ERROR]', error);
-
-        await sendTelegram(
-          userId,
-          `❌ Pairing failed: ${error.message}\nTry /pair again.`
-        );
-
-        record.stopped = true;
-
-        if (sessions.get(userId) === record) {
-          sessions.delete(userId);
-        }
-
-        try {
-          sock.end(error);
-        } catch {}
+      if (
+        record.stopped ||
+        sessions.get(userId) !== record
+      ) {
+        return;
       }
-    })();
+
+      record.pairingCode = code;
+
+      await sendTelegram(
+        userId,
+        `🔐 WHATSAPP PAIRING CODE\n\n${code}\n\n` +
+        `1. Open WhatsApp.\n` +
+        `2. Go to Linked Devices.\n` +
+        `3. Select Link with phone number.\n` +
+        `4. Enter this code.`
+      );
+
+    } catch (error) {
+      record.pairingRequested = false;
+      record.pairingCode = null;
+
+      console.error('[PAIR ERROR]', error);
+
+      await sendTelegram(
+        userId,
+        `❌ Pairing failed: ${error.message}`
+      );
+    }
   }
 
   // ========================================
-  // CONNECTION EVENTS
+  // CONNECTION UPDATE
   // ========================================
 
   sock.ev.on('connection.update', async update => {
-    if (sessions.get(userId) !== record) return;
+    if (
+      sessions.get(userId) !== record ||
+      record.stopped
+    ) {
+      return;
+    }
 
-    const { connection, lastDisconnect } = update;
+    const { connection, lastDisconnect, qr } = update;
 
-    if (connection === 'connecting') {
-      console.log(`[WA] Connecting ${userId}`);
+    if (connection === 'connecting' || qr) {
+      record.connectionState = 'connecting';
+
+      if (
+        phoneNumber &&
+        !state.creds.registered &&
+        !record.pairingRequested
+      ) {
+        await sleep(1500);
+
+        if (
+          !record.stopped &&
+          sessions.get(userId) === record &&
+          !state.creds.registered
+        ) {
+          await requestPairingCode();
+        }
+      }
     }
 
     if (connection === 'open') {
+      record.connectionState = 'open';
       record.connected = true;
       record.reconnecting = false;
+      record.reconnectCount = 0;
+
+      if (record.pairingTimer) {
+        clearTimeout(record.pairingTimer);
+        record.pairingTimer = null;
+      }
 
       console.log(`[WA] Connected ${userId}`);
 
       await sendTelegram(
         userId,
-        '✅ WhatsApp connected successfully!\nUse /status to check your session.'
+        '✅ WhatsApp connected!'
       );
     }
 
     if (connection === 'close') {
+      record.connectionState = 'close';
       record.connected = false;
+
+      if (record.pairingTimer) {
+        clearTimeout(record.pairingTimer);
+        record.pairingTimer = null;
+      }
 
       if (record.stopped) return;
 
-      const status = getCode(lastDisconnect?.error);
+      const code = statusCode(lastDisconnect?.error);
 
-      console.log(`[WA] Closed ${userId}: ${status}`);
+      console.log(`[WA] Closed ${userId}: ${code}`);
 
-      if (status === DisconnectReason.loggedOut) {
+      if (code === DisconnectReason.loggedOut) {
         record.stopped = true;
 
         if (sessions.get(userId) === record) {
@@ -270,7 +388,7 @@ async function connectWhatsApp(userId, phoneNumber = null) {
 
         await sendTelegram(
           userId,
-          '❌ WhatsApp logged out. Use /pair to connect again.'
+          '❌ WhatsApp logged out.\nUse /pair NUMBER again.'
         );
 
         return;
@@ -278,39 +396,70 @@ async function connectWhatsApp(userId, phoneNumber = null) {
 
       if (record.reconnecting) return;
 
+      if (record.reconnectCount >= 5) {
+        record.stopped = true;
+
+        await sendTelegram(
+          userId,
+          '⚠️ Reconnect limit reached. Use /status or /pair NUMBER.'
+        );
+
+        return;
+      }
+
       record.reconnecting = true;
 
-      const oldTimer = reconnectTimers.get(userId);
-      if (oldTimer) clearTimeout(oldTimer);
-
       const delay =
-        status === DisconnectReason.restartRequired ? 1000 : 5000;
+        code === DisconnectReason.restartRequired
+          ? 1200
+          : 5000;
 
       const timer = setTimeout(async () => {
         reconnectTimers.delete(userId);
 
-        if (record.stopped) return;
-        if (sessions.get(userId) !== record) return;
+        if (
+          record.stopped ||
+          sessions.get(userId) !== record
+        ) {
+          return;
+        }
+
+        record.stopped = true;
 
         try {
-          await connectWhatsApp(userId, null);
+          await connectWhatsApp(
+            userId,
+            record.phoneNumber,
+            record.reconnectCount + 1
+          );
         } catch (error) {
-          record.reconnecting = false;
-          console.error('[RECONNECT]', error.message);
+          await sendTelegram(
+            userId,
+            `❌ Reconnect failed: ${error.message}`
+          );
         }
       }, delay);
+
+      const oldTimer = reconnectTimers.get(userId);
+
+      if (oldTimer) clearTimeout(oldTimer);
 
       reconnectTimers.set(userId, timer);
     }
   });
 
   // ========================================
-  // INCOMING WHATSAPP COMMANDS
+  // WHATSAPP COMMAND HANDLER
   // ========================================
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify') return;
-    if (sessions.get(userId) !== record) return;
+    if (
+      type !== 'notify' ||
+      sessions.get(userId) !== record ||
+      record.stopped
+    ) {
+      return;
+    }
 
     for (const message of messages) {
       if (!message.message || message.key.fromMe) continue;
@@ -319,530 +468,345 @@ async function connectWhatsApp(userId, phoneNumber = null) {
 
       if (!jid || jid === 'status@broadcast') continue;
 
-      const text =
+      const messageText =
         message.message.conversation ||
         message.message.extendedTextMessage?.text ||
         message.message.imageMessage?.caption ||
         message.message.videoMessage?.caption ||
         '';
 
-      if (!text.startsWith('.')) continue;
+      if (!messageText.startsWith('.')) continue;
 
-      const parts = text.slice(1).trim().split(/\s+/);
+      const parts = messageText.slice(1).trim().split(/\s+/);
       const command = (parts.shift() || '').toLowerCase();
       const args = parts.join(' ');
-      const reply = async response => {
-        await sock.sendMessage(jid, { text: response }, {
-          quoted: message
-        });
+
+      const reply = async (response, options = {}) => {
+        return sock.sendMessage(
+          jid,
+          {
+            text: String(response),
+            ...options
+          },
+          { quoted: message }
+        );
+      };
+
+      const isGroup = jid.endsWith('@g.us');
+      const sender = message.key.participant || jid;
+
+      const contextInfo =
+        message.message?.extendedTextMessage?.contextInfo ||
+        message.message?.imageMessage?.contextInfo ||
+        message.message?.videoMessage?.contextInfo;
+
+      let target =
+        contextInfo?.mentionedJid?.[0] ||
+        contextInfo?.participant ||
+        null;
+
+      if (
+        !target &&
+        digitsOnly(args).length >= 7 &&
+        [
+          'add', 'kick', 'promote', 'demote',
+          'warn', 'warnings', 'resetwarn', 'slap', 'hug'
+        ].includes(command)
+      ) {
+        target = `${digitsOnly(args)}@s.whatsapp.net`;
+      }
+
+      let isAdmin = false;
+      let botIsAdmin = false;
+      let metadata = null;
+
+      if (isGroup) {
+        try {
+          metadata = await sock.groupMetadata(jid);
+
+          const senderParticipant =
+            metadata?.participants?.find(
+              p => cleanJid(p.id) === cleanJid(sender)
+            );
+
+          const botParticipant =
+            metadata?.participants?.find(
+              p => cleanJid(p.id) === cleanJid(sock.user?.id)
+            );
+
+          isAdmin = Boolean(senderParticipant?.admin);
+          botIsAdmin = Boolean(botParticipant?.admin);
+
+        } catch (error) {
+          console.error('[GROUP METADATA]', error.message);
+        }
+      }
+
+      const requireAdmin = () => {
+        if (!isGroup) {
+          throw new Error('This command only works in groups.');
+        }
+
+        if (!isAdmin || !botIsAdmin) {
+          throw new Error(
+            'You and the bot must be group admins.'
+          );
+        }
       };
 
       try {
-        switch (command) {
-          case 'menu':
-          case 'help':
-            await reply(getMenu());
-            break;
 
-          case 'ping':
-            await reply('🏓 Pong! WhatsApp bot is responding.');
-            break;
+        // ====================================
+        // GROUP ADMIN COMMANDS
+        // ====================================
 
-          case 'alive':
-            await reply('🟢 MY WA HOST V3 is online.');
-            break;
+        if (isGroup) {
 
-          case 'owner':
-            await reply('🤖 MY WA HOST V3\nManaged through Telegram.');
-            break;
+          if (['kick', 'promote', 'demote'].includes(command)) {
+            requireAdmin();
 
-          case 'status':
-            await reply(record.connected
-              ? '🟢 WhatsApp connected.'
-              : '🟡 WhatsApp reconnecting.');
-            break;
-
-          case 'time':
-            await reply(new Date().toLocaleString());
-            break;
-
-          case 'jid':
-            await reply(`Chat ID: ${jid}`);
-            break;
-
-          case 'profile':
-          case 'info': {
-            const name = message.pushName || 'Unknown';
-            await reply(`Profile name: ${name}\nChat: ${jid}`);
-            break;
-          }
-
-          case 'echo':
-            await reply(args || 'Usage: .echo your text');
-            break;
-
-          case 'quote':
-            await reply(`“${args || 'Nothing supplied'}”`);
-            break;
-
-          case 'reverse':
-            await reply(args ? [...args].reverse().join('') : 'Usage: .reverse TEXT');
-            break;
-
-          case 'upper':
-            await reply(args ? args.toUpperCase() : 'Usage: .upper TEXT');
-            break;
-
-          case 'lower':
-            await reply(args ? args.toLowerCase() : 'Usage: .lower TEXT');
-            break;
-
-          case 'count':
-            await reply(`Characters: ${args.length}\nWords: ${args.trim() ? args.trim().split(/\s+/).length : 0}`);
-            break;
-
-          case 'groups': {
-            const groups = await sock.groupFetchAllParticipating();
-            const names = Object.values(groups).map(g => g.subject);
-            await reply(names.length
-              ? `YOUR GROUPS\n\n${names.map((n, i) => `${i + 1}. ${n}`).join('\n')}`
-              : 'No groups found.');
-            break;
-          }
-
-          case 'contacts': {
-            const contacts = Object.keys(record.state?.contacts || {});
-            await reply(`Saved contact entries: ${contacts.length}`);
-            break;
-          }
-
-          case 'math': {
-            if (!/^[\d+\-*/().%\s]+$/.test(args)) {
-              await reply('Only basic arithmetic is supported.');
-              break;
+            if (!target) {
+              return reply('Reply to or mention a user.');
             }
 
-            // No eval or Function execution.
-            const tokens = args.match(/\d+(?:\.\d+)?|[()+\-*/%]/g) || [];
-            if (tokens.join('') !== args.replace(/\s/g, '')) {
-              await reply('Invalid arithmetic expression.');
-              break;
-            }
+            const action =
+              command === 'kick' ? 'remove' : command;
 
-            // Safe arithmetic parser.
-            const calculate = expression => {
-              let index = 0;
+            await sock.groupParticipantsUpdate(
+              jid,
+              [target],
+              action
+            );
 
-              function primary() {
-                const token = tokens[index++];
-
-                if (token === '(') {
-                  const value = sum();
-                  if (tokens[index++] !== ')') throw Error('Missing )');
-                  return value;
-                }
-
-                if (token === '-') return -primary();
-                if (token === '+') return primary();
-
-                const number = Number(token);
-                if (!Number.isFinite(number)) throw Error('Invalid number');
-                return number;
-              }
-
-              function product() {
-                let value = primary();
-
-                while (['*', '/', '%'].includes(tokens[index])) {
-                  const operator = tokens[index++];
-                  const next = primary();
-
-                  if ((operator === '/' || operator === '%') && next === 0) {
-                    throw Error('Division by zero');
-                  }
-
-                  if (operator === '*') value *= next;
-                  if (operator === '/') value /= next;
-                  if (operator === '%') value %= next;
-                }
-
-                return value;
-              }
-
-              function sum() {
-                let value = product();
-
-                while (['+', '-'].includes(tokens[index])) {
-                  const operator = tokens[index++];
-                  const next = product();
-                  value = operator === '+' ? value + next : value - next;
-                }
-
-                return value;
-              }
-
-              const result = sum();
-              if (index !== tokens.length || !Number.isFinite(result)) {
-                throw Error('Invalid expression');
-              }
-
-              return result;
-            };
-
-            try {
-              await reply(`Result: ${calculate(args)}`);
-            } catch {
-              await reply('Invalid arithmetic expression.');
-            }
-            break;
+            return reply(`✅ ${command} successful.`);
           }
 
-          default:
-            await reply('Unknown command. Send .menu to see commands.');
-        }
-      } catch (error) {
-        console.error('[WA COMMAND]', command, error);
-        await reply('❌ Command failed. Please try again.');
-      }
-    }
-  });
-
-  return record;
-}
-
-// ==========================================
-// TELEGRAM COMMANDS
-// ==========================================
-
-bot.command('start', async ctx => {
-  if (!isPrivate(ctx)) return;
-  await ctx.reply(getMenu());
-});
-
-bot.command('menu', async ctx => {
-  if (!isPrivate(ctx)) return;
-  await ctx.reply(getMenu());
-});
-
-bot.command('help', async ctx => {
-  if (!isPrivate(ctx)) return;
-  await ctx.reply(getMenu());
-});
-
-bot.command('ping', async ctx => {
-  if (!isPrivate(ctx)) return;
-  await ctx.reply('🏓 MY WA HOST V3 is responding!');
-});
-
-bot.command('alive', async ctx => {
-  if (!isPrivate(ctx)) return;
-  await ctx.reply('🟢 MY WA HOST V3 is online.');
-});
-
-bot.command('owner', async ctx => {
-  if (!isPrivate(ctx)) return;
-  await ctx.reply('🤖 MY WA HOST V3\nTelegram-controlled WhatsApp bot.');
-});
-
-bot.command('time', async ctx => {
-  if (!isPrivate(ctx)) return;
-  await ctx.reply(new Date().toLocaleString());
-});
-
-bot.command('pair', async ctx => {
-  if (!isPrivate(ctx)) return;
-
-  const userId = String(ctx.from.id);
-  const phone = String(ctx.match || '').replace(/\D/g, '');
-
-  if (phone.length < 10 || phone.length > 15) {
-    return ctx.reply('Usage: /pair 234XXXXXXXXXX');
-  }
-
-  if (locks.has(userId)) {
-    return ctx.reply('⏳ Pairing is already being started.');
-  }
-
-  const old = getRecord(userId);
-
-  if (old?.connected || old?.state.creds.registered) {
-    return ctx.reply('An existing WhatsApp session is active or connecting. Use /status.');
-  }
-
-  if (old) {
-    old.stopped = true;
-    try { old.sock.end(new Error('New pairing requested')); } catch {}
-    sessions.delete(userId);
-  }
-
-  locks.add(userId);
-
-  await ctx.reply('⏳ Starting WhatsApp connection. Your pairing code will arrive here.');
-
-  try {
-    await connectWhatsApp(userId, phone);
-  } catch (error) {
-    console.error('[PAIR]', error);
-    await ctx.reply(`❌ Pairing could not start: ${error.message}`);
-  } finally {
-    locks.delete(userId);
-  }
-});
-
-bot.command('status', async ctx => {
-  if (!isPrivate(ctx)) return;
-
-  const record = getRecord(ctx.from.id);
-
-  if (!record) {
-    return ctx.reply('🔴 No WhatsApp session. Use /pair NUMBER.');
-  }
-
-  if (record.connected) {
-    return ctx.reply('🟢 WhatsApp connected.');
-  }
+          if (command === 'add') {
+            requireAdmin();
 
-  if (record.pairingCode) {
-    return ctx.reply('🟡 Pairing code delivered. Enter it in WhatsApp.');
-  }
+            const number = digitsOnly(args);
 
-  return ctx.reply('🟡 WhatsApp is connecting or waiting for pairing.');
-});
+            if (number.length < 7 || number.length > 15) {
+              return reply('Usage: .add 2348012345678');
+            }
 
-bot.command('logout', async ctx => {
-  if (!isPrivate(ctx)) return;
+            await sock.groupParticipantsUpdate(
+              jid,
+              [`${number}@s.whatsapp.net`],
+              'add'
+            );
 
-  const userId = String(ctx.from.id);
-  const record = getRecord(userId);
+            return reply(
+              '✅ Add request sent. WhatsApp may require the person to accept an invite.'
+            );
+          }
 
-  if (!record) {
-    return ctx.reply('No WhatsApp session found.');
-  }
+          if (command === 'mute') {
+            requireAdmin();
 
-  record.stopped = true;
-  sessions.delete(userId);
+            await sock.groupSettingUpdate(
+              jid,
+              'announcement'
+            );
 
-  const timer = reconnectTimers.get(userId);
-  if (timer) clearTimeout(timer);
-  reconnectTimers.delete(userId);
+            return reply('🔇 Group muted.');
+          }
 
-  try {
-    if (record.connected) {
-      await record.sock.logout();
-    } else {
-      record.sock.end(new Error('User logout'));
-    }
-  } catch (error) {
-    console.error('[LOGOUT]', error.message);
-  }
+          if (command === 'unmute') {
+            requireAdmin();
 
-  await fs.rm(getPath(userId), {
-    recursive: true,
-    force: true
-  });
+            await sock.groupSettingUpdate(
+              jid,
+              'not_announcement'
+            );
 
-  await ctx.reply('✅ WhatsApp session disconnected.');
-});
+            return reply('🔊 Group unmuted.');
+          }
 
-bot.command('sessions', async ctx => {
-  if (!isPrivate(ctx)) return;
+          if (command === 'group') {
+            requireAdmin();
 
-  const record = getRecord(ctx.from.id);
+            if (args.toLowerCase() === 'close') {
+              await sock.groupSettingUpdate(jid, 'locked');
 
-  await ctx.reply(record
-    ? `Your session: ${record.connected ? 'Connected' : 'Connecting'}`
-    : 'You have no active session.');
-});
+              return reply('🔒 Group info editing closed.');
+            }
 
-bot.command('send', async ctx => {
-  if (!isPrivate(ctx)) return;
+            if (args.toLowerCase() === 'open') {
+              await sock.groupSettingUpdate(jid, 'unlocked');
 
-  const record = getRecord(ctx.from.id);
+              return reply('🔓 Group info editing opened.');
+            }
 
-  if (!record?.connected) {
-    return ctx.reply('Connect WhatsApp first using /pair.');
-  }
+            return reply('Usage: .group open / .group close');
+          }
 
-  const input = String(ctx.match || '');
-  const separator = input.indexOf('|');
+          if (command === 'subject') {
+            requireAdmin();
 
-  if (separator === -1) {
-    return ctx.reply('Usage: /send 234XXXXXXXXXX | Hello');
-  }
+            if (!args) {
+              return reply('Usage: .subject NEW NAME');
+            }
 
-  const number = input.slice(0, separator).replace(/\D/g, '');
-  const message = input.slice(separator + 1).trim();
+            await sock.groupUpdateSubject(jid, args);
 
-  if (number.length < 10 || !message) {
-    return ctx.reply('Invalid number or empty message.');
-  }
+            return reply('✅ Subject updated.');
+          }
 
-  try {
-    await record.sock.sendMessage(`${number}@s.whatsapp.net`, {
-      text: message
-    });
+          if (command === 'desc') {
+            requireAdmin();
 
-    await ctx.reply('✅ Message sent.');
-  } catch (error) {
-    console.error('[SEND]', error);
-    await ctx.reply('❌ Message could not be sent.');
-  }
-});
+            await sock.groupUpdateDescription(jid, args);
 
-bot.command('jid', async ctx => {
-  if (!isPrivate(ctx)) return;
+            return reply('✅ Description updated.');
+          }
 
-  const record = getRecord(ctx.from.id);
+          if (command === 'link') {
+            requireAdmin();
 
-  if (!record?.connected) return ctx.reply('WhatsApp is not connected.');
+            const code = await sock.groupInviteCode(jid);
 
-  const user = record.sock.user;
+            return reply(
+              `https://chat.whatsapp.com/${code}`
+            );
+          }
 
-  await ctx.reply(`WhatsApp ID: ${user?.id || 'Unavailable'}`);
-});
+          if (command === 'revoke') {
+            requireAdmin();
 
-bot.command('profile', async ctx => {
-  if (!isPrivate(ctx)) return;
+            await sock.groupRevokeInvite(jid);
 
-  const record = getRecord(ctx.from.id);
+            return reply('✅ Invite link revoked.');
+          }
 
-  if (!record?.connected) return ctx.reply('WhatsApp is not connected.');
+          if (command === 'tagall' || command === 'hidetag') {
+            requireAdmin();
 
-  const user = record.sock.user;
-
-  await ctx.reply(
-    `Name: ${user?.name || 'Unknown'}\nID: ${user?.id || 'Unknown'}`
-  );
-});
-
-bot.command('groups', async ctx => {
-  if (!isPrivate(ctx)) return;
-
-  const record = getRecord(ctx.from.id);
-
-  if (!record?.connected) return ctx.reply('WhatsApp is not connected.');
-
-  try {
-    const groups = await record.sock.groupFetchAllParticipating();
-    const list = Object.values(groups).map((g, i) => `${i + 1}. ${g.subject}`);
-
-    await ctx.reply(list.length ? list.join('\n') : 'No groups found.');
-  } catch {
-    await ctx.reply('Could not load groups.');
-  }
-});
-
-bot.command('contacts', async ctx => {
-  if (!isPrivate(ctx)) return;
-
-  const record = getRecord(ctx.from.id);
-
-  if (!record?.connected) return ctx.reply('WhatsApp is not connected.');
-
-  await ctx.reply('Contact information is available as WhatsApp messages and sync events; a complete contact directory is not currently stored.');
-});
-
-// ==========================================
-// SESSION RESTORATION
-// ==========================================
-
-async function restoreSessions() {
-  console.log('[SYSTEM] Restoring sessions...');
-
-  const entries = await fs.readdir(
-    SESSION_DIR,
-    { withFileTypes: true }
-  );
-
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-
-    const userId = entry.name;
-
-    if (!/^\d+$/.test(userId)) continue;
-
-    try {
-      const { state } = await useMultiFileAuthState(getPath(userId));
-
-      if (!state.creds.registered) {
-        console.log(`[SYSTEM] Incomplete session skipped: ${userId}`);
-        continue;
-      }
-
-      await connectWhatsApp(userId);
-      console.log(`[SYSTEM] Restored ${userId}`);
-    } catch (error) {
-      console.error(`[RESTORE] ${userId}:`, error.message);
-    }
-  }
-}
-
-// ==========================================
-// HEALTH SERVER
-// ==========================================
-
-const server = http.createServer((req, res) => {
-  res.setHeader('Content-Type', 'application/json');
-
-  if (req.url === '/health') {
-    res.writeHead(200);
-    return res.end(JSON.stringify({
-      status: 'online',
-      name: 'MY WA HOST V3',
-      sessions: sessions.size
-    }));
-  }
-
-  res.writeHead(200);
-  res.end(JSON.stringify({ message: 'MY WA HOST V3 online' }));
-});
-
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`[SERVER] Listening on ${PORT}`);
-});
-
-// ==========================================
-// TELEGRAM STARTUP
-// ==========================================
-
-bot.catch(error => {
-  console.error('[TELEGRAM ERROR]', error.message);
-});
-
-async function start() {
-  await bot.api.deleteWebhook({
-    drop_pending_updates: true
-  });
-
-  await bot.api.setMyCommands([
-    { command: 'start', description: 'Start bot' },
-    { command: 'menu', description: 'Show commands' },
-    { command: 'help', description: 'Help' },
-    { command: 'pair', description: 'Pair WhatsApp' },
-    { command: 'status', description: 'WhatsApp status' },
-    { command: 'logout', description: 'Disconnect WhatsApp' },
-    { command: 'send', description: 'Send WhatsApp message' },
-    { command: 'ping', description: 'Test bot' },
-    { command: 'alive', description: 'Server status' },
-    { command: 'sessions', description: 'Your session' },
-    { command: 'jid', description: 'WhatsApp ID' },
-    { command: 'profile', description: 'WhatsApp profile' },
-    { command: 'groups', description: 'List groups' },
-    { command: 'contacts', description: 'Contact information' },
-    { command: 'owner', description: 'Bot information' },
-    { command: 'time', description: 'Server time' }
-  ]);
-
-  await restoreSessions();
-
-  console.log('[SYSTEM] Starting Telegram polling...');
-
-  await bot.start({
-    onStart: () => console.log('MY WA HOST V3 ONLINE')
-  });
-}
-
-start().catch(error => {
-  console.error('[FATAL]', error);
-  process.exit(1);
-});
+            const participants =
+              metadata?.participants || [];
+
+            const mentions = participants.map(p => p.id);
+
+            const text =
+              command === 'hidetag'
+                ? (args || '📢 Announcement')
+                : `📢 *ANNOUNCEMENT*\n\n${
+                    mentions.map(
+                      m => `@${m.split('@')[0]}`
+                    ).join('\n')
+                  }${args ? `\n\n${args}` : ''}`;
+
+            return sock.sendMessage(jid, {
+              text,
+              mentions
+            });
+          }
+
+          if (command === 'groupinfo' || command === 'gstatus') {
+            if (!metadata) {
+              return reply('Could not fetch group information.');
+            }
+
+            return reply(
+              `*NAME:* ${metadata.subject}\n` +
+              `*MEMBERS:* ${metadata.participants.length}\n` +
+              `*ADMINS:* ${metadata.participants.filter(p => p.admin).length}\n` +
+              `*DESC:* ${metadata.desc || 'None'}`
+            );
+          }
+
+          if (command === 'members' || command === 'admins') {
+            if (!metadata) {
+              return reply('Could not fetch group members.');
+            }
+
+            const selected = metadata.participants.filter(
+              p => command === 'admins' ? Boolean(p.admin) : true
+            );
+
+            const lines = selected.map(
+              (p, i) => `${i + 1}. @${p.id.split('@')[0]}`
+            );
+
+            return sock.sendMessage(jid, {
+              text:
+                `*${command.toUpperCase()} (${lines.length})*\n\n` +
+                `${lines.join('\n') || 'None'}`,
+              mentions: selected.map(p => p.id)
+            });
+          }
+
+          if (command === 'rules') {
+            return reply(
+              `*RULES*\n\n${settingsFor(jid).rules}`
+            );
+          }
+
+          if (command === 'setrules') {
+            requireAdmin();
+
+            if (!args) {
+              return reply('Usage: .setrules YOUR RULES');
+            }
+
+            settingsFor(jid).rules = args;
+
+            return reply('✅ Rules updated.');
+          }
+
+          if (command === 'antilink') {
+            requireAdmin();
+
+            if (!['on', 'off'].includes(args.toLowerCase())) {
+              return reply('Usage: .antilink on/off');
+            }
+
+            settingsFor(jid).antilink =
+              args.toLowerCase() === 'on';
+
+            return reply(
+              `✅ Anti-link setting: ${args.toLowerCase()}.`
+            );
+          }
+
+          if (command === 'antispam') {
+            requireAdmin();
+
+            if (!['on', 'off'].includes(args.toLowerCase())) {
+              return reply('Usage: .antispam on/off');
+            }
+
+            settingsFor(jid).antispam =
+              args.toLowerCase() === 'on';
+
+            return reply(
+              `✅ Anti-spam setting: ${args.toLowerCase()}.`
+            );
+          }
+
+          if (command === 'warn') {
+            requireAdmin();
+
+            if (!target) {
+              return reply('Mention or reply to the user.');
+            }
+
+            const key = `${jid}:${cleanJid(target)}`;
+
+            const count =
+              (groupWarnings.get(key) || 0) + 1;
+
+            groupWarnings.set(key, count);
+
+            return reply(
+              `⚠️ *WARNING ISSUED*\n` +
+              `User: @${target.split('@')[0]}\n` +
+              `Warnings: ${count}`,
+              { mentions: [target] }
+            );
+          }
+
+          if (command === 'warnings') {
+            if (!target) target = sender;
+
+     
